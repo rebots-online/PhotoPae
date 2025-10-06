@@ -69,7 +69,7 @@ const BuyCreditsModal: React.FC<BuyCreditsModalProps> = ({ isOpen, onClose, onPu
                     <div className="text-center">
                         <p className="text-4xl font-extrabold text-transparent bg-clip-text bg-gradient-to-r from-cyan-400 to-blue-500">{pkg.credits}</p>
                         <p className="text-lg font-semibold text-gray-200">Credits</p>
-                        <p className="mt-4 text-xl font-bold text-white">${pkg.price.toFixed(2)}</p>
+                        <p className="mt-4 text-lg font-bold text-white">${pkg.price.toFixed(2)}</p>
                     </div>
                 </div>
             ))}

@@ -12,7 +12,7 @@ import Spinner from './components/Spinner';
 import FilterPanel from './components/FilterPanel';
 import AdjustmentPanel from './components/AdjustmentPanel';
 import CropPanel from './components/CropPanel';
-import { UndoIcon, RedoIcon, EyeIcon } from './components/icons';
+import { UndoIcon, RedoIcon, EyeIcon, ZoomInIcon, ZoomOutIcon, ExpandIcon } from './components/icons';
 import StartScreen from './components/StartScreen';
 import LoginScreen from './components/LoginScreen';
 import BuyCreditsModal from './components/BuyCreditsModal';
@@ -34,6 +34,21 @@ const dataURLtoFile = (dataurl: string, filename: string): File => {
     return new File([u8arr], filename, {type:mime});
 }
 
+// Helper to draw a checkerboard pattern for transparency
+const drawCheckerboard = (ctx: CanvasRenderingContext2D, width: number, height: number) => {
+    const size = 20;
+    ctx.fillStyle = '#18181b'; // a dark gray for the base
+    ctx.fillRect(0, 0, width, height);
+    ctx.fillStyle = '#27272a'; // a slightly lighter gray for the checks
+    for (let y = 0; y < height; y += size) {
+        for (let x = 0; x < width; x += size) {
+            if ((x / size + y / size) % 2 === 0) {
+                ctx.fillRect(x, y, size, size);
+            }
+        }
+    }
+};
+
 type Tab = 'retouch' | 'adjust' | 'filters' | 'crop';
 type User = { name: string; credits: number };
 
@@ -46,8 +61,6 @@ const App: React.FC = () => {
   const [prompt, setPrompt] = useState<string>('');
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
-  const [editHotspot, setEditHotspot] = useState<{ x: number, y: number } | null>(null);
-  const [displayHotspot, setDisplayHotspot] = useState<{ x: number, y: number } | null>(null);
   const [activeTab, setActiveTab] = useState<Tab>('retouch');
   
   const [crop, setCrop] = useState<Crop>();
@@ -55,6 +68,14 @@ const App: React.FC = () => {
   const [aspect, setAspect] = useState<number | undefined>();
   const [isComparing, setIsComparing] = useState<boolean>(false);
   const imgRef = useRef<HTMLImageElement>(null);
+  const editorContainerRef = useRef<HTMLDivElement>(null);
+  
+  // Zoom and Pan State
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [isPanning, setIsPanning] = useState(false);
+  const [panStart, setPanStart] = useState({ x: 0, y: 0 });
+
 
   const currentImage = history[historyIndex] ?? null;
   const originalImage = history[0] ?? null;
@@ -67,13 +88,13 @@ const App: React.FC = () => {
     setHistoryIndex(-1);
     setError(null);
     setPrompt('');
-    setEditHotspot(null);
-    setDisplayHotspot(null);
     setActiveTab('retouch');
     setCrop(undefined);
     setCompletedCrop(undefined);
     setCurrentImageUrl(null);
     setOriginalImageUrl(null);
+    setZoom(1);
+    setPan({x: 0, y: 0});
   }, []);
 
   const handleLogin = useCallback((newUser: User) => {
@@ -128,16 +149,57 @@ const App: React.FC = () => {
     setCompletedCrop(undefined);
   }, [history, historyIndex]);
 
-  const handleImageUpload = useCallback((file: File) => {
+  const handleImageUpload = useCallback(async (file: File) => {
     setError(null);
-    setHistory([file]);
-    setHistoryIndex(0);
-    setEditHotspot(null);
-    setDisplayHotspot(null);
-    setActiveTab('retouch');
-    setCrop(undefined);
-    setCompletedCrop(undefined);
-  }, []);
+    setIsLoading(true);
+
+    try {
+        const image = new Image();
+        const url = URL.createObjectURL(file);
+        
+        const loadedImage = await new Promise<HTMLImageElement>((resolve, reject) => {
+            image.onload = () => {
+                URL.revokeObjectURL(url);
+                resolve(image);
+            };
+            image.onerror = (err) => {
+                URL.revokeObjectURL(url);
+                reject(err);
+            };
+            image.src = url;
+        });
+        
+        const PADDING_FACTOR = 1.5;
+        const canvas = document.createElement('canvas');
+        canvas.width = loadedImage.naturalWidth * PADDING_FACTOR;
+        canvas.height = loadedImage.naturalHeight * PADDING_FACTOR;
+        const ctx = canvas.getContext('2d');
+
+        if (!ctx) throw new Error("Could not create canvas context");
+
+        drawCheckerboard(ctx, canvas.width, canvas.height);
+        
+        const destX = (canvas.width - loadedImage.naturalWidth) / 2;
+        const destY = (canvas.height - loadedImage.naturalHeight) / 2;
+        ctx.drawImage(loadedImage, destX, destY);
+
+        const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+        if (!blob) throw new Error("Could not convert canvas to blob");
+
+        const canvasFile = new File([blob], file.name.replace(/(\.[\w\d_-]+)$/i, '.png'), { type: 'image/png' });
+
+        setHistory([canvasFile]);
+        setHistoryIndex(0);
+        setActiveTab('retouch');
+        setCrop(undefined);
+        setCompletedCrop(undefined);
+    } catch (err) {
+        console.error("Error processing upload:", err);
+        setError("Could not process the uploaded image. Please try another file.");
+    } finally {
+        setIsLoading(false);
+    }
+}, []);
 
   const handleGenerate = useCallback(async () => {
     if (!currentImage) {
@@ -148,12 +210,8 @@ const App: React.FC = () => {
         setError("You don't have enough credits for this action.");
         return;
     }
-    if (!prompt.trim()) {
-        setError('Please enter a description for your edit.');
-        return;
-    }
-    if (!editHotspot) {
-        setError('Please click on the image to select an area to edit.');
+    if (!completedCrop || completedCrop.width === 0 || completedCrop.height === 0) {
+        setError('Please select an area on the image to perform an edit.');
         return;
     }
 
@@ -161,12 +219,15 @@ const App: React.FC = () => {
     setError(null);
     
     try {
-        const editedImageUrl = await generateEditedImage(currentImage, prompt, editHotspot);
+        let userTaskPrompt = prompt.trim();
+        if (!userTaskPrompt) {
+            userTaskPrompt = "The user did not provide a prompt. Your task is to perform a seamless object removal within the selected area. Fill the space with a realistic background that matches the surrounding context."
+        }
+
+        const editedImageUrl = await generateEditedImage(currentImage, userTaskPrompt, completedCrop);
         const newImageFile = dataURLtoFile(editedImageUrl, `edited-${Date.now()}.png`);
         addImageToHistory(newImageFile);
         setUser(prevUser => prevUser ? { ...prevUser, credits: prevUser.credits - 1 } : null);
-        setEditHotspot(null);
-        setDisplayHotspot(null);
     } catch (err) {
         const errorMessage = err instanceof Error ? err.message : 'An unknown error occurred.';
         setError(`Failed to generate the image. ${errorMessage}`);
@@ -174,7 +235,7 @@ const App: React.FC = () => {
     } finally {
         setIsLoading(false);
     }
-  }, [currentImage, prompt, editHotspot, addImageToHistory, user]);
+  }, [currentImage, prompt, completedCrop, addImageToHistory, user]);
   
   const handleApplyFilter = useCallback(async (filterPrompt: string) => {
     if (!currentImage) {
@@ -277,16 +338,12 @@ const App: React.FC = () => {
   const handleUndo = useCallback(() => {
     if (canUndo) {
       setHistoryIndex(historyIndex - 1);
-      setEditHotspot(null);
-      setDisplayHotspot(null);
     }
   }, [canUndo, historyIndex]);
   
   const handleRedo = useCallback(() => {
     if (canRedo) {
       setHistoryIndex(historyIndex + 1);
-      setEditHotspot(null);
-      setDisplayHotspot(null);
     }
   }, [canRedo, historyIndex]);
 
@@ -294,8 +351,6 @@ const App: React.FC = () => {
     if (history.length > 0) {
       setHistoryIndex(0);
       setError(null);
-      setEditHotspot(null);
-      setDisplayHotspot(null);
     }
   }, [history]);
 
@@ -304,16 +359,39 @@ const App: React.FC = () => {
   }, [resetEditorState]);
 
   const handleDownload = useCallback(() => {
-      if (currentImage) {
-          const link = document.createElement('a');
-          link.href = URL.createObjectURL(currentImage);
-          link.download = `edited-${currentImage.name}`;
-          document.body.appendChild(link);
-          link.click();
-          document.body.removeChild(link);
-          URL.revokeObjectURL(link.href);
-      }
-  }, [currentImage]);
+    if (currentImage && history.length > 0) {
+        const originalFile = history[0];
+        // Get the original filename without the extension
+        const baseName = originalFile.name.lastIndexOf('.') > 0 
+            ? originalFile.name.substring(0, originalFile.name.lastIndexOf('.'))
+            : originalFile.name;
+        
+        const defaultFilename = `${baseName}-pixshop-edit.png`;
+
+        const userInput = window.prompt("Enter a filename for your download (optional):", defaultFilename);
+
+        // If user cancels the prompt, do nothing.
+        if (userInput === null) {
+            return;
+        }
+
+        // Use default if input is empty, otherwise use user's input.
+        let finalFilename = userInput.trim() || defaultFilename;
+
+        // Ensure the filename ends with .png
+        if (!finalFilename.toLowerCase().endsWith('.png')) {
+            finalFilename += '.png';
+        }
+
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(currentImage);
+        link.download = finalFilename;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(link.href);
+    }
+  }, [currentImage, history]);
   
   const handleFileSelect = (files: FileList | null) => {
     if (files && files[0]) {
@@ -321,26 +399,62 @@ const App: React.FC = () => {
     }
   };
 
-  const handleImageClick = (e: React.MouseEvent<HTMLImageElement>) => {
-    if (activeTab !== 'retouch') return;
-    
-    const img = e.currentTarget;
-    const rect = img.getBoundingClientRect();
+  // Zoom & Pan Handlers
+  const handleWheel = useCallback((e: React.WheelEvent) => {
+    if (!editorContainerRef.current) return;
+    e.preventDefault();
 
-    const offsetX = e.clientX - rect.left;
-    const offsetY = e.clientY - rect.top;
-    
-    setDisplayHotspot({ x: offsetX, y: offsetY });
+    const rect = editorContainerRef.current.getBoundingClientRect();
+    // FIX: Replaced invalid destructuring syntax with standard variable declarations.
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top; // Mouse position relative to container
 
-    const { naturalWidth, naturalHeight, clientWidth, clientHeight } = img;
-    const scaleX = naturalWidth / clientWidth;
-    const scaleY = naturalHeight / clientHeight;
+    const zoomFactor = 1.1;
+    const newZoom = e.deltaY < 0 ? zoom * zoomFactor : zoom / zoomFactor;
+    const clampedZoom = Math.max(0.1, Math.min(10, newZoom));
 
-    const originalX = Math.round(offsetX * scaleX);
-    const originalY = Math.round(offsetY * scaleY);
+    // Pan so the mouse pointer is the center of the zoom
+    const newPan = {
+        x: x - (x - pan.x) * (clampedZoom / zoom),
+        y: y - (y - pan.y) * (clampedZoom / zoom)
+    };
 
-    setEditHotspot({ x: originalX, y: originalY });
-};
+    setZoom(clampedZoom);
+    setPan(newPan);
+  }, [zoom, pan]);
+
+  const handleMouseDown = useCallback((e: React.MouseEvent) => {
+    setIsPanning(true);
+    setPanStart({ x: e.clientX - pan.x, y: e.clientY - pan.y });
+  }, [pan]);
+
+  const handleMouseMove = useCallback((e: React.MouseEvent) => {
+    if (isPanning) {
+        setPan({ x: e.clientX - panStart.x, y: e.clientY - panStart.y });
+    }
+  }, [isPanning, panStart]);
+
+  const handleMouseUp = useCallback(() => {
+    setIsPanning(false);
+  }, []);
+  
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+        if (e.key === '=' || e.key === '+') {
+            setZoom(z => Math.min(10, z * 1.2));
+        }
+        if (e.key === '-') {
+            setZoom(z => Math.max(0.1, z / 1.2));
+        }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, []);
+
+  const resetView = useCallback(() => {
+    setZoom(1);
+    setPan({x: 0, y: 0});
+  }, []);
 
   const renderEditorContent = () => {
     if (error) {
@@ -362,44 +476,37 @@ const App: React.FC = () => {
       return <StartScreen onFileSelect={handleFileSelect} />;
     }
 
-    const imageDisplay = (
-      <div className="relative">
-        {/* Base image is the original, always at the bottom */}
-        {originalImageUrl && (
-            <img
-                key={originalImageUrl}
-                src={originalImageUrl}
-                alt="Original"
-                className="w-full h-auto object-contain max-h-[60vh] rounded-xl pointer-events-none"
-            />
-        )}
-        {/* The current image is an overlay that fades in/out for comparison */}
-        <img
-            ref={imgRef}
-            key={currentImageUrl}
-            src={currentImageUrl}
-            alt="Current"
-            onClick={handleImageClick}
-            className={`absolute top-0 left-0 w-full h-auto object-contain max-h-[60vh] rounded-xl transition-opacity duration-200 ease-in-out ${isComparing ? 'opacity-0' : 'opacity-100'} ${activeTab === 'retouch' ? 'cursor-crosshair' : ''}`}
-        />
-      </div>
-    );
-    
-    // For ReactCrop, we need a single image element. We'll use the current one.
-    const cropImageElement = (
-      <img 
-        ref={imgRef}
-        key={`crop-${currentImageUrl}`}
-        src={currentImageUrl} 
-        alt="Crop this image"
-        className="w-full h-auto object-contain max-h-[60vh] rounded-xl"
-      />
-    );
+    const isRetouchOrCrop = activeTab === 'retouch' || activeTab === 'crop';
 
+    const imageDisplay = (
+        <div 
+          style={{ 
+            transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+            cursor: isPanning ? 'grabbing' : (isRetouchOrCrop ? 'crosshair' : 'grab')
+          }}
+          className="transition-transform duration-100 ease-out"
+        >
+            <img
+                ref={imgRef}
+                key={currentImageUrl}
+                src={isComparing ? originalImageUrl : currentImageUrl}
+                alt="Current"
+                className={`w-full h-auto object-contain rounded-xl`}
+            />
+        </div>
+    );
 
     return (
-      <div className="w-full max-w-4xl mx-auto flex flex-col items-center gap-6 animate-fade-in">
-        <div className="relative w-full shadow-2xl rounded-xl overflow-hidden bg-black/20">
+      <div className="w-full max-w-7xl mx-auto flex flex-col items-center gap-6 animate-fade-in">
+        <div 
+            ref={editorContainerRef}
+            className="relative w-full h-[65vh] shadow-2xl rounded-xl overflow-hidden bg-black/20 flex items-center justify-center"
+            onWheel={handleWheel}
+            onMouseDown={handleMouseDown}
+            onMouseMove={handleMouseMove}
+            onMouseUp={handleMouseUp}
+            onMouseLeave={handleMouseUp}
+        >
             {isLoading && (
                 <div className="absolute inset-0 bg-black/70 z-30 flex flex-col items-center justify-center gap-4 animate-fade-in">
                     <Spinner />
@@ -407,26 +514,17 @@ const App: React.FC = () => {
                 </div>
             )}
             
-            {activeTab === 'crop' ? (
+            {isRetouchOrCrop ? (
               <ReactCrop 
                 crop={crop} 
                 onChange={c => setCrop(c)} 
                 onComplete={c => setCompletedCrop(c)}
-                aspect={aspect}
-                className="max-h-[60vh]"
+                aspect={activeTab === 'crop' ? aspect : undefined}
+                className="max-h-full max-w-full"
               >
-                {cropImageElement}
+                {imageDisplay}
               </ReactCrop>
             ) : imageDisplay }
-
-            {displayHotspot && !isLoading && activeTab === 'retouch' && (
-                <div 
-                    className="absolute rounded-full w-6 h-6 bg-blue-500/50 border-2 border-white pointer-events-none -translate-x-1/2 -translate-y-1/2 z-10"
-                    style={{ left: `${displayHotspot.x}px`, top: `${displayHotspot.y}px` }}
-                >
-                    <div className="absolute inset-0 rounded-full w-6 h-6 animate-ping bg-blue-400"></div>
-                </div>
-            )}
         </div>
         
         <div className="w-full bg-gray-800/80 border border-gray-700/80 rounded-lg p-2 flex items-center justify-center gap-2 backdrop-blur-sm">
@@ -449,23 +547,23 @@ const App: React.FC = () => {
             {activeTab === 'retouch' && (
                 <div className="flex flex-col items-center gap-4">
                     <p className="text-md text-gray-400">
-                        {editHotspot ? 'Great! Now describe your localized edit below.' : 'Click an area on the image to make a precise edit.'}
+                        {completedCrop?.width ? 'Describe your edit below, or leave blank to remove the object.' : 'Select an area on the image to make an edit.'}
                     </p>
                     <form onSubmit={(e) => { e.preventDefault(); handleGenerate(); }} className="w-full flex items-center gap-2">
                         <input
                             type="text"
                             value={prompt}
                             onChange={(e) => setPrompt(e.target.value)}
-                            placeholder={editHotspot ? "e.g., 'change my shirt color to blue'" : "First click a point on the image"}
+                            placeholder={completedCrop?.width ? "e.g., 'change shirt to blue' or leave blank for removal" : "First select an area on the image"}
                             className="flex-grow bg-gray-800 border border-gray-700 text-gray-200 rounded-lg p-5 text-lg focus:ring-2 focus:ring-blue-500 focus:outline-none transition w-full disabled:cursor-not-allowed disabled:opacity-60"
-                            disabled={isLoading || !editHotspot}
+                            disabled={isLoading || !completedCrop?.width}
                         />
                         <button 
                             type="submit"
                             className="bg-gradient-to-br from-blue-600 to-blue-500 text-white font-bold py-5 px-8 text-lg rounded-lg transition-all duration-300 ease-in-out shadow-lg shadow-blue-500/20 hover:shadow-xl hover:shadow-blue-500/40 hover:-translate-y-px active:scale-95 active:shadow-inner disabled:from-gray-600 disabled:to-gray-500 disabled:shadow-none disabled:cursor-not-allowed disabled:transform-none"
-                            disabled={isLoading || !prompt.trim() || !editHotspot || (user?.credits ?? 0) < 1}
+                            disabled={isLoading || !completedCrop?.width || (user?.credits ?? 0) < 1}
                         >
-                            {user && user.credits > 0 ? 'Generate (-1 Credit)' : 'No Credits'}
+                            {user && user.credits > 0 ? 'Generate | 1 Credit' : 'No Credits'}
                         </button>
                     </form>
                 </div>
@@ -476,6 +574,12 @@ const App: React.FC = () => {
         </div>
         
         <div className="flex flex-wrap items-center justify-center gap-3 mt-6">
+            <button onClick={() => setZoom(z => Math.min(10, z * 1.5))} className="p-3 bg-white/10 border border-white/20 rounded-md hover:bg-white/20" aria-label="Zoom In"><ZoomInIcon className="w-5 h-5" /></button>
+            <button onClick={() => setZoom(z => Math.max(0.1, z / 1.5))} className="p-3 bg-white/10 border border-white/20 rounded-md hover:bg-white/20" aria-label="Zoom Out"><ZoomOutIcon className="w-5 h-5" /></button>
+            <button onClick={resetView} className="p-3 bg-white/10 border border-white/20 rounded-md hover:bg-white/20" aria-label="Reset View"><ExpandIcon className="w-5 h-5" /></button>
+
+            <div className="h-6 w-px bg-gray-600 mx-1 hidden sm:block"></div>
+
             <button 
                 onClick={handleUndo}
                 disabled={!canUndo}

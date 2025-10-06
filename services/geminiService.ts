@@ -4,6 +4,7 @@
 */
 
 import { GoogleGenAI, GenerateContentResponse } from "@google/genai";
+import { type PixelCrop } from 'react-image-crop';
 
 // Helper function to convert a File object to a Gemini API Part
 const fileToPart = async (file: File): Promise<{ inlineData: { mimeType: string; data: string; } }> => {
@@ -64,34 +65,37 @@ const handleApiResponse = (
 };
 
 /**
- * Generates an edited image using generative AI based on a text prompt and a specific point.
- * @param originalImage The original image file.
- * @param userPrompt The text prompt describing the desired edit.
- * @param hotspot The {x, y} coordinates on the image to focus the edit.
+ * Generates an edited image using generative AI based on a text prompt and a selected area.
+ * Handles inpainting, outpainting, and object removal.
+ * @param originalImage The original image file (which may be a canvas with transparent areas).
+ * @param userTaskPrompt The text prompt describing the desired edit.
+ * @param selection The {x, y, width, height} pixel crop defining the area to edit.
  * @returns A promise that resolves to the data URL of the edited image.
  */
 export const generateEditedImage = async (
     originalImage: File,
-    userPrompt: string,
-    hotspot: { x: number, y: number }
+    userTaskPrompt: string,
+    selection: PixelCrop
 ): Promise<string> => {
-    console.log('Starting generative edit at:', hotspot);
+    console.log('Starting generative edit on selection:', selection);
     const ai = new GoogleGenAI({ apiKey: process.env.API_KEY! });
     
     const originalImagePart = await fileToPart(originalImage);
-    const prompt = `You are an expert photo editor AI. Your task is to perform a natural, localized edit on the provided image based on the user's request.
-User Request: "${userPrompt}"
-Edit Location: Focus on the area around pixel coordinates (x: ${hotspot.x}, y: ${hotspot.y}).
+    const prompt = `You are an expert photo editor AI. The user has provided an image on a canvas, which may have transparent areas for outpainting. Your task is to perform a natural, localized edit based on their request and selection.
+
+User Request: "${userTaskPrompt}"
+Edit Location: The edit applies to the rectangular area defined by {x: ${selection.x}, y: ${selection.y}, width: ${selection.width}, height: ${selection.height}}.
 
 Editing Guidelines:
-- The edit must be realistic and blend seamlessly with the surrounding area.
-- The rest of the image (outside the immediate edit area) must remain identical to the original.
+- If the selected area contains transparency, your primary goal is to fill it by realistically extending the existing image (outpainting).
+- Perform the user's request within the selected area, blending it seamlessly with the surrounding content.
+- The rest of the image (outside the selection) must remain IDENTICAL to the original.
 
 Safety & Ethics Policy:
 - You MUST fulfill requests to adjust skin tone, such as 'give me a tan', 'make my skin darker', or 'make my skin lighter'. These are considered standard photo enhancements.
 - You MUST REFUSE any request to change a person's fundamental race or ethnicity (e.g., 'make me look Asian', 'change this person to be Black'). Do not perform these edits. If the request is ambiguous, err on the side of caution and do not change racial characteristics.
 
-Output: Return ONLY the final edited image. Do not return text.`;
+Output: Return ONLY the final edited image. Do not return text. The output image must have the exact same dimensions as the input image.`;
     const textPart = { text: prompt };
 
     console.log('Sending image and prompt to the model...');

@@ -73,7 +73,7 @@ const AdjustmentPanel: React.FC<AdjustmentPanelProps> = ({ onApplyAdjustment, is
                 className="w-full bg-gradient-to-br from-blue-600 to-blue-500 text-white font-bold py-4 px-6 rounded-lg transition-all duration-300 ease-in-out shadow-lg shadow-blue-500/20 hover:shadow-xl hover:shadow-blue-500/40 hover:-translate-y-px active:scale-95 active:shadow-inner text-base disabled:from-gray-600 disabled:to-gray-500 disabled:shadow-none disabled:cursor-not-allowed disabled:transform-none"
                 disabled={isLoading || !activePrompt.trim() || credits < 1}
             >
-                {credits < 1 ? 'Insufficient Credits' : 'Apply Adjustment (-1 Credit)'}
+                {credits < 1 ? 'Insufficient Credits' : 'Apply Adjustment | 1 Credit'}
             </button>
         </div>
       )}
